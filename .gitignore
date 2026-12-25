@@ -1,0 +1,7 @@
+node_modules/
+*.identity.json
+identity.json
+vault.json
+cookies*.json
+envelope*.json
+.env

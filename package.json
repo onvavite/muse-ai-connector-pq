@@ -1,0 +1,16 @@
+{
+  "name": "muse-ai-connector-pq",
+  "version": "0.1.0",
+  "description": "Clean-room Muse connector core with hybrid post-quantum encrypted credential vault and machine-to-machine sync. No plaintext cookies ever leave a machine.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": { "node": ">=22" },
+  "bin": { "musebridge-pq": "src/cli.mjs" },
+  "scripts": { "test": "node --test test/crypto.test.mjs" },
+  "dependencies": {
+    "@noble/ciphers": "^2.5.0",
+    "@noble/curves": "^2.5.2",
+    "@noble/hashes": "^2.5.1",
+    "@noble/post-quantum": "^0.8.1"
+  }
+}
