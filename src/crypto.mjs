@@ -22,10 +22,44 @@ export const SUITE = 'X25519+ML-KEM-1024/HKDF-SHA512/XChaCha20-Poly1305+ML-DSA-8
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 export const b64 = (u8) => Buffer.from(u8).toString('base64url');
-export const unb64 = (s) => new Uint8Array(Buffer.from(s, 'base64url'));
+// Strict base64url: Node's decoder silently ignores invalid characters and
+// accepts non-canonical encodings, which makes the same bytes representable
+// by many strings (replay-cache and pinning confusion). Reject anything that
+// does not re-encode to itself.
+export const unb64 = (s, expectedLength) => {
+  if (typeof s !== 'string' || !/^[A-Za-z0-9_-]*$/.test(s)) throw new Error('invalid base64url');
+  const bytes = new Uint8Array(Buffer.from(s, 'base64url'));
+  if (b64(bytes) !== s) throw new Error('non-canonical base64url');
+  if (expectedLength !== undefined && bytes.length !== expectedLength) {
+    throw new Error(`invalid length: expected ${expectedLength} bytes, got ${bytes.length}`);
+  }
+  return bytes;
+};
+// Canonical JSON (keys sorted recursively) so a fingerprint depends only on
+// the bundle contents, never on the key order of the file it was loaded from.
+const canonical = (value) => {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+};
 export const fingerprint = (publicBundle) =>
-  Buffer.from(sha3_256(enc.encode(JSON.stringify(publicBundle)))).toString('hex')
+  Buffer.from(sha3_256(enc.encode(canonical(publicBundle)))).toString('hex')
     .replace(/(.{4})/g, '$1 ').trim();
+
+const PUBLIC_LENGTHS = { mlKem1024: 1568, x25519: 32, mlDsa87: 2592 };
+const SECRET_LENGTHS = { mlKem1024: 3168, x25519: 32, mlDsa87: 4896 };
+function validatePublicBundle(bundle) {
+  if (!bundle || typeof bundle !== 'object') throw new Error('public bundle required');
+  if (bundle.suite !== SUITE) throw new Error('unsupported suite in public bundle');
+  for (const [field, length] of Object.entries(PUBLIC_LENGTHS)) unb64(bundle[field], length);
+  return bundle;
+}
+function validateSecret(secret, fields) {
+  if (!secret || typeof secret !== 'object') throw new Error('secret bundle required');
+  for (const field of fields) unb64(secret[field], SECRET_LENGTHS[field]);
+}
 
 export function generateIdentity() {
   const kem = ml_kem1024.keygen();
@@ -49,63 +83,102 @@ export function generateIdentity() {
 function deriveKey({ kemSecret, xSecret, transcript }) {
   const ikm = concatBytes(kemSecret, xSecret);
   const salt = sha3_256(transcript);
-  return hkdf(sha512, ikm, salt, enc.encode(`muse-connector-pq/v1/${SUITE}`), 32);
+  try {
+    return hkdf(sha512, ikm, salt, enc.encode(`muse-connector-pq/v1/${SUITE}`), 32);
+  } finally {
+    ikm.fill(0);
+  }
 }
 
 // Seal `plaintext` (Uint8Array) for `recipientPublic`, signed by `sender`.
 // `context` is a short purpose string bound into the AAD, e.g. "cookie-sync".
 export function seal(plaintext, recipientPublic, sender, context = 'data') {
-  const kemEnc = ml_kem1024.encapsulate(unb64(recipientPublic.mlKem1024));
+  validatePublicBundle(recipientPublic);
+  validatePublicBundle(sender?.public);
+  validateSecret(sender?.secret, ['mlDsa87']);
+  if (typeof context !== 'string' || context.length === 0 || context.length > 128) {
+    throw new Error('context must be a short string');
+  }
+  const kemEnc = ml_kem1024.encapsulate(unb64(recipientPublic.mlKem1024, 1568));
   const eph = x25519.keygen();
-  const xSecret = x25519.getSharedSecret(eph.secretKey, unb64(recipientPublic.x25519));
-  const header = {
-    v: 1,
-    suite: SUITE,
-    context,
-    ts: Date.now(),
-    sender: fingerprint(sender.public),
-    recipient: fingerprint(recipientPublic),
-    kemCiphertext: b64(kemEnc.cipherText),
-    ephemeralX25519: b64(eph.publicKey),
-    nonce: b64(randomBytes(24)),
-  };
-  const headerBytes = enc.encode(JSON.stringify(header));
-  const key = deriveKey({
-    kemSecret: kemEnc.sharedSecret,
-    xSecret,
-    transcript: concatBytes(headerBytes, unb64(recipientPublic.mlKem1024), unb64(recipientPublic.x25519)),
-  });
-  const ciphertext = xchacha20poly1305(key, unb64(header.nonce), headerBytes).encrypt(plaintext);
-  const signature = ml_dsa87.sign(concatBytes(headerBytes, ciphertext), unb64(sender.secret.mlDsa87));
-  key.fill(0); kemEnc.sharedSecret.fill(0); xSecret.fill(0); eph.secretKey.fill(0);
-  return { header, ciphertext: b64(ciphertext), signature: b64(signature) };
+  let xSecret; let key;
+  try {
+    xSecret = x25519.getSharedSecret(eph.secretKey, unb64(recipientPublic.x25519, 32));
+    const header = {
+      v: 1,
+      suite: SUITE,
+      context,
+      ts: Date.now(),
+      msgId: b64(randomBytes(16)),
+      sender: fingerprint(sender.public),
+      recipient: fingerprint(recipientPublic),
+      kemCiphertext: b64(kemEnc.cipherText),
+      ephemeralX25519: b64(eph.publicKey),
+      nonce: b64(randomBytes(24)),
+    };
+    const headerBytes = enc.encode(JSON.stringify(header));
+    key = deriveKey({
+      kemSecret: kemEnc.sharedSecret,
+      xSecret,
+      transcript: concatBytes(headerBytes, unb64(recipientPublic.mlKem1024, 1568), unb64(recipientPublic.x25519, 32)),
+    });
+    const ciphertext = xchacha20poly1305(key, unb64(header.nonce, 24), headerBytes).encrypt(plaintext);
+    const signature = ml_dsa87.sign(concatBytes(headerBytes, ciphertext), unb64(sender.secret.mlDsa87, 4896));
+    return { header, ciphertext: b64(ciphertext), signature: b64(signature) };
+  } finally {
+    key?.fill(0); kemEnc.sharedSecret.fill(0); xSecret?.fill(0); eph.secretKey.fill(0);
+  }
 }
 
 // Open an envelope addressed to `recipient` (full identity), requiring a valid
 // signature from `senderPublic`. Throws on any tampering, wrong recipient,
 // wrong sender, wrong context, or stale timestamp (default max age 10 min;
 // pass maxAgeMs: Infinity for at-rest data).
-export function open(envelope, recipient, senderPublic, { context = 'data', maxAgeMs = 10 * 60_000 } = {}) {
-  const { header } = envelope;
+export function open(envelope, recipient, senderPublic, { context = 'data', maxAgeMs = 10 * 60_000, seen = null } = {}) {
+  validatePublicBundle(recipient?.public);
+  validatePublicBundle(senderPublic);
+  validateSecret(recipient?.secret, ['mlKem1024', 'x25519']);
+  const { header } = envelope ?? {};
+  if (!header || typeof header !== 'object' || Array.isArray(header)) throw new Error('unsupported envelope');
   if (header.v !== 1 || header.suite !== SUITE) throw new Error('unsupported envelope');
   if (header.context !== context) throw new Error('context mismatch');
   if (header.recipient !== fingerprint(recipient.public)) throw new Error('not addressed to this machine');
   if (header.sender !== fingerprint(senderPublic)) throw new Error('unexpected sender');
+  // A non-numeric ts would make the age comparison NaN and silently bypass
+  // the replay window; require a finite number explicitly.
+  if (typeof header.ts !== 'number' || !Number.isFinite(header.ts)) throw new Error('invalid timestamp');
   if (Math.abs(Date.now() - header.ts) > maxAgeMs) throw new Error('stale envelope (replay window)');
+  const kemCiphertext = unb64(header.kemCiphertext, 1568);
+  const ephemeralX25519 = unb64(header.ephemeralX25519, 32);
+  const nonce = unb64(header.nonce, 24);
+  if (header.msgId !== undefined) unb64(header.msgId, 16);
   const headerBytes = enc.encode(JSON.stringify(header));
   const ciphertext = unb64(envelope.ciphertext);
-  const ok = ml_dsa87.verify(unb64(envelope.signature), concatBytes(headerBytes, ciphertext), unb64(senderPublic.mlDsa87));
+  const signature = unb64(envelope.signature, 4627);
+  const ok = ml_dsa87.verify(signature, concatBytes(headerBytes, ciphertext), unb64(senderPublic.mlDsa87, 2592));
   if (!ok) throw new Error('signature verification failed');
-  const kemSecret = ml_kem1024.decapsulate(unb64(header.kemCiphertext), unb64(recipient.secret.mlKem1024));
-  const xSecret = x25519.getSharedSecret(unb64(recipient.secret.x25519), unb64(header.ephemeralX25519));
-  const key = deriveKey({
-    kemSecret, xSecret,
-    transcript: concatBytes(headerBytes, unb64(recipient.public.mlKem1024), unb64(recipient.public.x25519)),
-  });
+  // Replay defence inside the timestamp window: callers that execute side
+  // effects (tool calls, cookie sync) pass a persistent Set; each envelope
+  // may then be opened at most once. Keyed on the signature hash so even
+  // pre-msgId envelopes are covered.
+  let replayId;
+  if (seen) {
+    replayId = Buffer.from(sha3_256(signature)).toString('hex');
+    if (seen.has(replayId)) throw new Error('replayed envelope');
+  }
+  let kemSecret; let xSecret; let key;
   try {
-    return xchacha20poly1305(key, unb64(header.nonce), headerBytes).decrypt(ciphertext);
+    kemSecret = ml_kem1024.decapsulate(kemCiphertext, unb64(recipient.secret.mlKem1024, 3168));
+    xSecret = x25519.getSharedSecret(unb64(recipient.secret.x25519, 32), ephemeralX25519);
+    key = deriveKey({
+      kemSecret, xSecret,
+      transcript: concatBytes(headerBytes, unb64(recipient.public.mlKem1024, 1568), unb64(recipient.public.x25519, 32)),
+    });
+    const plaintext = xchacha20poly1305(key, nonce, headerBytes).decrypt(ciphertext);
+    if (seen) seen.add(replayId);
+    return plaintext;
   } finally {
-    key.fill(0); kemSecret.fill(0); xSecret.fill(0);
+    key?.fill(0); kemSecret?.fill(0); xSecret?.fill(0);
   }
 }
 

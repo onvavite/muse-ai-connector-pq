@@ -73,10 +73,17 @@ Not protected against (no software can fix these):
 
 ## Status
 
-v0.1.0 is the cryptographic core: machine identities, sealed envelopes, and
-the encrypted vault, with tests. The BB/ACP bridge layer plugs into `seal` /
-`open` with context strings (`cookie-sync`, `tool-call`, `chat`) so no
-plaintext path is ever introduced. Clean-room implementation written from the
-public concept; no code copied from the original project.
+v0.2.0: cryptographic core (machine identities, sealed envelopes, encrypted
+vault) plus the bridge layer (`src/bridge.mjs`, ACP-like JSON-RPC 2.0 over
+stdio, sessions sealed end to end with `chat` / `tool-call` / `cookie-sync`
+contexts, pinned peers only, no plaintext on the wire or in logs), CI on
+Node 22/24, an operations guide (`docs/OPERATIONS.md`) and a published
+adversarial audit (`audits/`). 100 tests green, including 76 adversarial
+attack tests. Known open design items from the audit: identity secret keys
+are protected by file permissions only (encrypted identity file planned),
+vault rollback detection and forward secrecy are proposed for v0.3. No real
+Muse account is connected by this code; the prompt handler is a hook.
+Clean-room implementation written from the public concept; no code copied
+from the original project.
 
 Licence: Apache-2.0.

@@ -29,8 +29,12 @@ const passphrase = () => {
 
 switch (cmd) {
   case 'keygen': {
+    if (!args[0]) { console.error('usage: musebridge-pq keygen <identity.json>'); process.exit(2); }
     const identity = generateIdentity();
-    writeFileSync(args[0], JSON.stringify(identity, null, 2), { mode: 0o600 });
+    // 'wx': refuse to overwrite an existing identity (silent truncation of
+    // secret keys) and never write secrets into a pre-existing file whose
+    // permissions we do not control.
+    writeFileSync(args[0], JSON.stringify(identity, null, 2), { mode: 0o600, flag: 'wx' });
     chmodSync(args[0], 0o600);
     console.log(`identity written to ${args[0]} (0600)`);
     console.log(`fingerprint: ${fingerprint(identity.public)}`);
